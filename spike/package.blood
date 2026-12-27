@@ -1,0 +1,6 @@
+Package {
+    name: "wardprobe"
+    version: "0.1.0"
+    entry: "wardprobe.main"
+    deps: [Dep { name: "toml", source: .Blood }]
+}

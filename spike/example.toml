@@ -1,0 +1,4 @@
+# Sample declaration
+[agent]
+enabled=true
+names=["one","two"]

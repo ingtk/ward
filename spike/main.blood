@@ -1,0 +1,39 @@
+namespace wardprobe
+
+fn convert(path: str, json: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error } {
+    let source = std.sys.Fs.read_text(path)?
+    let doc = toml.parse(source)?
+    if json { toml.encode_json(doc, false) } else { toml.format(source)? }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 2 || (args[0] != "--json" && args[0] != "--toml") {
+        std.sys.Stdio.write_out("{\"error\":\"usage\"}\n")?
+        return 2
+    }
+    let output = convert(args[1], args[0] == "--json") catch {
+        toml.Error { .. } => {
+            std.sys.Stdio.write_out("{\"error\":\"toml\"}\n")?
+            return 3
+        }
+        _ => {
+            std.sys.Stdio.write_out("{\"error\":\"input\"}\n")?
+            return 4
+        }
+    }
+    std.sys.Stdio.write_out(output)?
+    return 0
+}
+
+test "in-memory conversion" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("source", "# keep\nname='ward'\n")?
+        let json = convert("source", true)?
+        assert json == "{\"name\":\"ward\"}"
+        assert std.json.encode("ward") == "\"ward\""
+        std.sys.write_text("copy", convert("source", false)?)?
+        assert convert("copy", true)? == json
+        assert (convert("missing", true) ?? "missing") == "missing"
+    }
+}
