@@ -13,10 +13,13 @@ User scope with default roots. Paths identify potential destinations. Enroll fil
 | Ward intent | Claude Code | Codex | Antigravity |
 | --- | --- | --- | --- |
 | deny command (constraint) | `permissions.deny` for proven tool matches | `prefix_rule` with `decision="forbidden"` for matching outside-sandbox prefixes | Block pending verification |
+| `required_isolation` (constraint) | Block unless the requested isolation is verified for every affected tool | Block unless the effective mode enforces the full requirement | Block pending verification |
 | sandbox (preference) | `sandbox.enabled` for boolean intent | `sandbox_mode` for matching modes | Omit |
 | reasoning_effort | Omit pending model mapping | `model_reasoning_effort` for supported values | Omit |
 | mcp (stdio) | Omit at user scope | `mcp_servers.<id>` | `mcpServers.<id>` candidate in MCP file |
 | hooks (optional) | `hooks` by event | Omit | Verify event schema in hooks file |
+
+A `sandbox` preference cannot weaken or satisfy `required_isolation` on its own. Reject conflicting settings during validation.
 
 Unverified candidates behave as unsupported. Omit with diagnostics for preferences. Block for constraints. For example an unconditional ban on a command cannot be implemented by a rule limited to outside-sandbox execution. Reject the plan even if the prefix matches.
 

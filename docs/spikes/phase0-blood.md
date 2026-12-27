@@ -8,9 +8,14 @@ Debian 13 arm64, Clang 19. [Blood](https://blood-lang.org/) is early pre-alpha. 
 
 ```sh
 sudo apt-get install --no-install-recommends clang lld libc6-dev
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
-# Inspect the installer before running. It checks the release SHA-256 sums.
-sh install.sh --version 0.0.25
+(
+  set -e
+  installer=$(mktemp)
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/427981f4d5a53da52eaa1f70b75170bd23c2de46/tools/install/install.sh -o "$installer"
+  # Inspect the installer before running. It checks the release SHA-256 sums.
+  sh "$installer" --version 0.0.25
+)
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 cd spike
