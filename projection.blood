@@ -61,6 +61,23 @@ fn validate_preferences(v: toml.Value) fails { Problem } {
     }
 }
 
+fn internal() -> Problem {
+    Problem { status: 1, code: "internal", message: "Cannot encode projection" }
+}
+
+fn prefix_words(prefix: str) -> Vec<str> fails { Problem } {
+    let words = prefix.split(" ")
+    if words.contains("") { fail invalid("Empty prefix") }
+    for word in words {
+        for c in word.chars() {
+            if c < 33 || c == 127 || c == 40 || c == 41 || c == 42 || c == 92 {
+                fail invalid("Expected literal command words")
+            }
+        }
+    }
+    words
+}
+
 fn project(intent: Intent) -> Projection fails { Problem } {
     let v = intent.fields.clone()
     if v.get("required_isolation") is .Some(_) { fail invalid("Isolation cannot be verified") }
@@ -78,10 +95,10 @@ fn project(intent: Intent) -> Projection fails { Problem } {
         let permissions: Vec<str> = []
         for rule in intent.deny {
             if claude && rule.starts_with("Bash(") && rule.ends_with(")") && rule.len() > 6 {
+                let _ = prefix_words(rule[5..rule.len() - 1].clone())?
                 permissions.push(rule.clone())
             } else if codex && rule.starts_with("outside-sandbox:") {
-                let words = rule[16..rule.len()].clone().split(" ")
-                if words.contains("") { fail invalid("Empty prefix") }
+                let words = prefix_words(rule[16..rule.len()].clone())?
                 rules.push("prefix_rule(pattern=${std.json.encode(words)}, decision=\"forbidden\")\n")
             } else { fail invalid("Cannot enforce deny on $t") }
         }
@@ -108,12 +125,12 @@ fn project(intent: Intent) -> Projection fails { Problem } {
         }
         if claude {
             let body = "{${std.text.join(json, ",")}}\n"
-            let _ = std.json.Value.parse(body) catch { _ => fail invalid("Invalid JSON projection") }
+            let _ = std.json.Value.parse(body) catch { _ => fail internal() }
             files.push(Output { target: t.clone(), path: ".claude/settings.json", body })
         }
         if codex {
             let body = emit(toml.Value.Table { entries }, "")?
-            let _ = toml.parse(body) catch { _ => fail invalid("Invalid TOML projection") }
+            let _ = toml.parse(body) catch { _ => fail internal() }
             files.push(Output { target: t.clone(), path: ".codex/config.toml", body })
             files.push(Output { target: t.clone(), path: ".codex/rules/ward.rules", body: rules })
         }

@@ -1,0 +1,42 @@
+namespace ward
+
+fn schema() -> str {
+    let targets: Vec<str> = ["claude", "codex", "antigravity"]
+    let fields: Vec<str> = ["deny", "required_isolation", "sandbox", "reasoning_effort", "mcp", "hooks"]
+    let paths: Vec<str> = [
+        "permissions.deny", "", "sandbox.enabled", "", "", "hooks",
+        "prefix_rule", "", "sandbox_mode", "model_reasoning_effort", "mcp_servers", "",
+        "", "", "", "", "", ""
+    ]
+    let mappings: Vec<str> = []
+    for i in 0..targets.len() {
+        for j in 0..fields.len() {
+            let path = paths[i * 6 + j].clone()
+            let coverage = if path != "" { "conditional" } else if j < 2 { "block" } else { "omit" }
+            mappings.push("{\"version\":1,\"field\":${quote(fields[j])},\"target\":${quote(targets[i])},\"coverage\":\"$coverage\",\"path\":${quote(path)}}")
+        }
+    }
+    let result = std.text.join([
+        r#"{"commands":{"#,
+        r#""validate":{"type":"object","properties":{"config":{"type":"string"},"profile":{"type":"string"}},"additionalProperties":false}"#,
+        r#","diff":{"type":"object","properties":{"config":{"type":"string"},"profile":{"type":"string"},"accepted_deletions":{"type":"array","items":{"type":"string"},"uniqueItems":true}},"additionalProperties":false}"#,
+        r#","schema":{"type":"object","maxProperties":0}"#,
+        r#","apply":{"dry_run":true}"#,
+        r#"},"model":{"type":"object","properties":{"#,
+        r#""include":{"type":"array","items":{"type":"string"}},"#,
+        r#""profiles":{"type":"object","additionalProperties":{"type":"object","properties":{"#,
+        r#""extends":{"type":"string"}"#,
+        r#","targets":{"type":"array","items":{"enum":["claude","codex","antigravity"]}}"#,
+        r#","deny":{"type":"array","items":{"type":"string"}}"#,
+        r#","required_isolation":false"#,
+        r#","sandbox":{"type":["boolean","string"]}"#,
+        r#","reasoning_effort":{"type":"string"}"#,
+        r#","mcp":{"type":"object"}"#,
+        r#","hooks":{"type":"object"}"#,
+        r#"},"additionalProperties":false}}},"additionalProperties":false},"#,
+        r#""targets":{"claude":[".claude/settings.json"],"codex":[".codex/config.toml",".codex/rules/ward.rules"],"antigravity":[]},"mappings":["#,
+    ], "")
+    result.push(std.text.join(mappings, ","))
+    result.push("]}")
+    result
+}

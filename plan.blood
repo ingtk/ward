@@ -1,0 +1,124 @@
+namespace ward
+
+fn parse_native(path: str, raw: str) -> std.json.Value fails { Problem } {
+    let text = raw.clone()
+    if path.ends_with(".toml") {
+        let doc = toml.parse(raw) catch { _ => fail io() }
+        text = toml.encode_json(doc, false)
+    }
+    let obj = std.json.Value.parse(text) catch { _ => fail io() }
+    if !(obj is .Object { .. }) { fail io() }
+    obj
+}
+
+fn unknown(old: std.json.Value, wanted: std.json.Value, parent: str, mut paths: Vec<str>) fails { Problem } {
+    let std.json.Value.Object { keys, values } = old else { fail io() }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys.get(i).clone()
+        if seen.contains(k) { fail io() }
+        seen.push(k.clone())
+        let path = "$parent[${quote(k)}]"
+        let v = values.get(i).clone()
+        let next = wanted.get(k) ?? std.json.Value.Null
+        if v is .Object { .. } && next is .Object { .. } {
+            unknown(v, next, path, mut paths)?
+        } else if next is .Null || v != next {
+            let mode = v.as_str().unwrap_or("")
+            let modes: Vec<str> = ["read-only", "workspace-write", "danger-full-access"]
+            let efforts: Vec<str> = ["none", "minimal", "low", "medium", "high", "xhigh"]
+            if !(next is .Null) && parent == "" {
+                if k == "sandbox_mode" && modes.contains(mode) { continue }
+                if k == "model_reasoning_effort" && efforts.contains(mode) { continue }
+            }
+            paths.push(path)
+        }
+    }
+}
+
+fn drift(file: Output, old: str) -> Vec<str> fails { Problem } {
+    let paths: Vec<str> = []
+    if file.path.ends_with(".rules") {
+        let lines = file.body.lines()
+        let n: u64 = 0
+        for line in old.lines() {
+            n = n + 1
+            if line.trim() != "" && !lines.contains(line) { paths.push("line $n") }
+        }
+    } else {
+        unknown(parse_native(file.path, old)?, parse_native(file.path, file.body)?, "", mut paths)?
+    }
+    paths
+}
+
+fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Problem } {
+    let dir = "/"
+    let parent = std.path.parent(path) ?? "/"
+    for component in parent.split("/") {
+        if component == "" { continue }
+        dir = std.path.join(dir, component)
+        let entry = std.sys.Fs.stat(dir) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return .None,
+            _ => fail io(),
+        }
+        if entry.kind != .Dir { fail io() }
+    }
+    let stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail io(),
+    }
+    if stat.kind != .File { fail io() }
+    .Some(stat)
+}
+
+fn diff(intent: Intent, plan: Projection, home: str, accepted: Vec<str>, mut diagnostics: Vec<str>) -> str needs { std.sys.Fs } fails { Problem } {
+    let changes: Vec<str> = []
+    let bindings: Vec<str> = []
+    let ids: Vec<str> = []
+    let destinations: Vec<str> = []
+    for f in plan.files { destinations.push(f.path.clone()) }
+    destinations.sort()
+    for name in destinations {
+        for f in plan.files {
+            if f.path != name { continue }
+            let path = std.path.join(home, name)
+            let target = quote(f.target)
+            let dest = quote(path)
+            let before = "null"
+            let mode: u16 = 0
+            let op = "create"
+            let after = quote(sha(f.body))
+            let remove = name.ends_with(".rules") && f.body == ""
+            if remove {
+                op = "unchanged"
+                after = "null"
+            }
+            if metadata(path)? is .Some(stat) {
+                mode = stat.mode
+                let raw = read_checked(path, stat)?
+                before = quote(sha(raw))
+                op = if raw == f.body { "unchanged" } else { "replace" }
+                if remove { op = "delete" }
+                for key in drift(f, raw)? {
+                    let native = quote(key)
+                    let id = sha("[$target,$dest,$before,$native]")
+                    ids.push(id.clone())
+                    if !accepted.contains(id) {
+                        diagnostics.push("{\"severity\":\"error\",\"code\":\"unresolved_drift\",\"message\":\"Remove [redacted]\",\"patch\":\"- [redacted]\",\"file\":$dest,\"target\":$target,\"path\":$native,\"deletion_id\":\"$id\"}")
+                    }
+                }
+            }
+            bindings.push("[$dest,$target,\"$op\",$before,$after,$mode]")
+            if op != "unchanged" {
+                let patch = if op == "create" { "+ [redacted]" } else if remove { "- [redacted]" } else { "- [redacted]\\n+ [redacted]" }
+                changes.push("{\"target\":$target,\"path\":$dest,\"operation\":\"$op\",\"patch\":\"$patch\",\"before_sha256\":$before,\"after_sha256\":$after}")
+            }
+        }
+    }
+    ids.sort()
+    if ids != accepted { fail Problem { status: 5, code: "deletion_mismatch", message: "Missing or stale deletion IDs" } }
+    let approvals = std.json.encode(ids)
+    // JCS subset: fixed ASCII keys in lexical order, arrays, strings, null and small integers.
+    let canonical = "{\"accepted_deletions\":$approvals,\"catalog\":1,\"files\":[${std.text.join(bindings, ",")}],\"inputs\":${std.json.encode(intent.inputs)},\"profile\":${quote(intent.profile)},\"targets\":${std.json.encode(intent.targets)},\"version\":1,\"warnings\":[${std.text.join(plan.warnings, ",")}]}"
+    "{\"accepted_deletions\":$approvals,\"changes\":[${std.text.join(changes, ",")}],\"plan_hash\":\"${sha(canonical)}\"}"
+}

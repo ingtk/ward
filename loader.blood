@@ -90,18 +90,45 @@ fn guard(stack: Vec<str>, name: str) fails { Problem } {
     if stack.len() >= 128 { fail invalid("Too many levels") }
 }
 
-fn load(root: str, file: str, stack: Vec<str>, mut sources: Vec<Source>, mut inputs: Vec<str>) needs { std.sys.Fs } fails { Problem } {
+fn read_checked(path: str, expected: std.sys.Stat) -> str needs { std.sys.Fs } fails { Problem } {
+    if expected.kind != .File { fail io() }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail io() }
+    let data = read_descriptor(fd, expected) catch {
+        _ => {
+            std.sys.Fs.close(move fd) catch { _ => fail io() }
+            fail io()
+        },
+    }
+    std.sys.Fs.close(move fd) catch { _ => fail io() }
+    data
+}
+
+fn read_descriptor(fd: std.os.Fd, expected: std.sys.Stat) -> str needs { std.sys.Fs } fails { Problem } {
+    let actual = std.sys.Fs.stat_fd(fd) catch { _ => fail io() }
+    if actual.kind != .File || actual.file_id() != expected.file_id() { fail io() }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let count = std.sys.Fs.read_some(fd, mut bytes) catch { _ => fail io() }
+        if count == 0 { break }
+    }
+    bytes.to_str() catch { _ => fail io() }
+}
+
+fn load(root: str, pinned: std.sys.Stat, file: str, stack: Vec<str>, mut sources: Vec<Source>, mut inputs: Vec<str>) needs { std.sys.Fs } fails { Problem } {
     guard(stack, file)?
     let chain = stack.clone()
     chain.push(file.clone())
-    let raw = std.sys.Fs.read_text(file) catch { _ => fail io() }
+    let expected = std.sys.Fs.stat(file) catch { _ => fail io() }
+    let current = std.sys.Fs.stat(root) catch { _ => fail io() }
+    if current.kind != .Dir || current.file_id() != pinned.file_id() { fail invalid("Configuration root changed") }
+    let raw = read_checked(file, expected)?
     let doc = toml.parse(raw) catch { _ => fail invalid("Invalid TOML at $file") }
     check_keys(doc, ["include", "profiles"])?
     check_values(doc)?
     inputs.push(sha("${quote(file)}${sha(raw)}"))
     for path in strings(doc, "include")? {
         let child = checked(root, std.path.parent(file) ?? "/", path)?
-        load(root, child, chain, mut sources, mut inputs)?
+        load(root, pinned, child, chain, mut sources, mut inputs)?
     }
     for e in members(field(doc, "profiles"))? {
         check_keys(e.value, ["extends", "targets", "deny", "required_isolation", "sandbox", "reasoning_effort", "mcp", "hooks"])?
@@ -119,7 +146,7 @@ fn resolve(name: str, stack: Vec<str>, mut lineage: Vec<Source>, sources: Vec<So
             found = true
         }
     }
-    if !found { fail invalid("Missing profile $name") }
+    if !found || name == "" { fail invalid("Missing profile $name") }
     let base = empty()
     if p.get("extends") is .Some(_) {
         let chain = stack.clone()
@@ -138,7 +165,18 @@ fn resolve(name: str, stack: Vec<str>, mut lineage: Vec<Source>, sources: Vec<So
 fn normalize(file: str, profile: str) -> Intent needs { std.sys.Fs } fails { Problem } {
     let sources: Vec<Source> = []
     let inputs: Vec<str> = []
-    load(std.path.parent(file) ?? "/", file, [], mut sources, mut inputs)?
+    let root = std.path.parent(file) ?? "/"
+    let pinned = std.sys.Fs.stat(root) catch { _ => fail io() }
+    load(root, pinned, file, [], mut sources, mut inputs)?
+    for src in sources {
+        if src.key != profile {
+            let history: Vec<Source> = []
+            let rules: Vec<str> = []
+            let other = resolve(src.key, [], mut history, sources, mut rules)?
+            let _ = strings(other, "targets")?
+            validate_preferences(other)?
+        }
+    }
     let lineage: Vec<Source> = []
     let deny: Vec<str> = []
     let fields = resolve(profile, [], mut lineage, sources, mut deny)?

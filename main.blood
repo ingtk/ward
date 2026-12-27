@@ -1,0 +1,95 @@
+namespace ward
+
+struct Request {
+    config: str = "ward.toml", profile: str = "default",
+    accepted: Vec<str> = [], seen: Vec<str> = []
+}
+
+fn usage() -> Problem { Problem { status: 2, code: "usage", message: "Invalid or duplicate option" } }
+
+fn option(mut req: Request, key: str, value: std.json.Value, planning: bool) fails { Problem } {
+    if req.seen.contains(key) { fail usage() }
+    req.seen.push(key.clone())
+    if key == "accepted_deletions" && planning {
+        let std.json.Value.List { items } = value else { fail usage() }
+        for i in 0..items.len() {
+            let Option.Some(id) = items.get(i).as_str() else { fail usage() }
+            if req.accepted.contains(id) { fail usage() }
+            req.accepted.push(id)
+        }
+        req.accepted.sort()
+    } else {
+        let Option.Some(s) = value.as_str() else { fail usage() }
+        if s == "" || s.contains("\0") { fail usage() }
+        if key == "config" { req.config = s }
+        else if key == "profile" { req.profile = s }
+        else { fail usage() }
+    }
+}
+
+fn request(args: Vec<str>, cmd: str) -> Request needs { std.sys.Stdio } fails { Problem } {
+    let req = Request {}
+    let i: u64 = 1
+    let dry = false
+    let json = false
+    let stdin = false
+    while i < args.len() {
+        let flag = args[i].clone()
+        i = i + 1
+        if flag == "--json" && !json { json = true }
+        else if flag == "--dry-run" && cmd == "apply" && !dry { dry = true }
+        else if i < args.len() {
+            let arg = args[i].clone()
+            i = i + 1
+            if flag == "--request" && arg == "-" && !stdin {
+                stdin = true
+                let raw = std.sys.Stdio.read_all_bytes(1048576) catch { _ => fail usage() }
+                let obj = std.json.Value.parse(raw.to_str() ?? "") catch { _ => fail usage() }
+                let std.json.Value.Object { keys, values } = obj else { fail usage() }
+                for j in 0..keys.len() {
+                    option(mut req, keys.get(j), values.get(j), cmd != "validate")?
+                }
+            } else if flag == "--config" || flag == "--profile" {
+                option(mut req, flag[2..flag.len()].clone(), std.json.Value.Str { value: arg }, false)?
+            } else { fail usage() }
+        } else { fail usage() }
+    }
+    if cmd == "apply" && !dry { fail usage() }
+    if cmd == "schema" && !req.seen.is_empty() { fail usage() }
+    req
+}
+
+fn execute(cmd: str, args: Vec<str>, mut diagnostics: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if cmd == "" { fail usage() }
+    let req = request(args, cmd)?
+    if cmd == "schema" { return schema() }
+    let cwd = std.sys.Fs.resolve(".") catch { _ => fail io() }
+    let file = if req.config.starts_with("/") {
+        checked("/", "/", req.config[1..req.config.len()].clone())?
+    } else { checked("/", cwd, req.config)? }
+    let intent = normalize(file, req.profile)?
+    let plan = project(intent)?
+    diagnostics = plan.warnings.clone()
+    if cmd == "validate" { return "{\"valid\":true}" }
+    let home = std.sys.Env.var("WARD_HOME").unwrap_or(std.sys.Env.var("HOME").unwrap_or(""))
+    if !home.starts_with("/") { fail io() }
+    diff(intent, plan, home, req.accepted, mut diagnostics)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let commands: Vec<str> = ["validate", "diff", "schema", "apply"]
+    let cmd = if !args.is_empty() && commands.contains(args[0]) { args[0].clone() } else { "" }
+    let status: u8 = 0
+    let diagnostics: Vec<str> = []
+    let data = execute(cmd, args, mut diagnostics) catch {
+        Problem { status: n, code, message } => {
+            status = n
+            diagnostics.push("{\"severity\":\"error\",\"code\":${quote(code)},\"message\":${quote(message)}}")
+            "null"
+        },
+    }
+    let ok = status == 0
+    std.sys.Stdio.write_out("{\"version\":1,\"command\":\"$cmd\",\"ok\":$ok,\"data\":$data,\"diagnostics\":[${std.text.join(diagnostics, ",")}]}\n")?
+    status
+}
