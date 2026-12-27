@@ -1,0 +1,148 @@
+namespace ward
+
+struct Problem { status: u8, code: str, message: str }
+struct Source { file: str, key: str, value: toml.Value }
+struct Intent {
+    profile: str, targets: Vec<str>, deny: Vec<str>, fields: toml.Value,
+    lineage: Vec<Source>, inputs: Vec<str>
+}
+
+fn invalid(msg: str) -> Problem { Problem { status: 3, code: "invalid_config", message: msg.clone() } }
+fn io() -> Problem { Problem { status: 4, code: "input", message: "Cannot read or parse file" } }
+fn sha(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+fn quote(s: str) -> str { std.json.encode(s) }
+fn empty() -> toml.Value { .Table { entries: [] } }
+fn field(v: toml.Value, key: str) -> toml.Value { v.get(key).unwrap_or(empty()) }
+fn string(v: toml.Value, key: str) -> str { v.get_str(key).unwrap_or("") }
+
+fn members(v: toml.Value) -> Vec<toml.Entry> fails { Problem } {
+    let toml.Value.Table { entries } = v else { fail invalid("Expected table") }
+    entries.clone()
+}
+
+fn strings(v: toml.Value, key: str) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    if v.get(key) is .None { return out }
+    let Option.Some(items) = v.get_array(key) else { fail invalid("Expected array at $key") }
+    for item in items {
+        let toml.Value.Str { v: s } = item else { fail invalid("Expected string at $key") }
+        out.push(s.clone())
+    }
+    out
+}
+
+fn check_keys(v: toml.Value, allowed: Vec<str>) fails { Problem } {
+    for e in members(v)? {
+        if !allowed.contains(e.key) { fail invalid("Unknown key ${e.key}") }
+    }
+}
+
+fn check_values(v: toml.Value) fails { Problem } {
+    match v {
+        .Table { entries } => { for e in entries { check_values(e.value)? } },
+        .Array { items } => { for item in items { check_values(item)? } },
+        .Int { v: n } => {
+            if n < -9007199254740991 || n > 9007199254740991 { fail invalid("Unsafe integer") }
+        },
+        .Float { .. } | .DateTime { .. } => fail invalid("Unsupported scalar"),
+        _ => {},
+    }
+}
+
+fn merge(base: toml.Value, local: toml.Value, fragments: bool) -> toml.Value fails { Problem } {
+    if base is .Table { .. } && local is .Table { .. } {
+        let result = members(base)?
+        for e in members(local)? {
+            let found = for i in 0..result.len() {
+                if result[i].key == e.key {
+                    let next = merge(result[i].value, e.value, fragments)?
+                    result[i].value = next
+                    break true
+                }
+            } else { false }
+            if !found { result.push(e.clone()) }
+        }
+        return .Table { entries: result }
+    }
+    if fragments { fail invalid("Conflicting fragment definitions") }
+    local.clone()
+}
+
+fn checked(root: str, parent: str, path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if path.starts_with("/") || path.is_empty() || path.contains("\0") { fail invalid("Invalid path") }
+    let dir = parent.clone()
+    for part in path.split("/") {
+        if part == "." || part == "" { continue }
+        if part == ".." {
+            if dir == root { fail invalid("Path leaves configuration root") }
+            dir = std.path.parent(dir) ?? "/"
+        } else {
+            dir = std.path.join(dir, part)
+            let stat = std.sys.Fs.stat(dir) catch { _ => fail io() }
+            if stat.kind == .Symlink { fail invalid("Symbolic link at $dir") }
+        }
+    }
+    dir
+}
+
+fn guard(stack: Vec<str>, name: str) fails { Problem } {
+    if stack.contains(name) { fail invalid("Cycle ${std.text.join(stack, " -> ")} -> $name") }
+    if stack.len() >= 128 { fail invalid("Too many levels") }
+}
+
+fn load(root: str, file: str, stack: Vec<str>, mut sources: Vec<Source>, mut inputs: Vec<str>) needs { std.sys.Fs } fails { Problem } {
+    guard(stack, file)?
+    let chain = stack.clone()
+    chain.push(file.clone())
+    let raw = std.sys.Fs.read_text(file) catch { _ => fail io() }
+    let doc = toml.parse(raw) catch { _ => fail invalid("Invalid TOML at $file") }
+    check_keys(doc, ["include", "profiles"])?
+    check_values(doc)?
+    inputs.push(sha("${quote(file)}${sha(raw)}"))
+    for path in strings(doc, "include")? {
+        let child = checked(root, std.path.parent(file) ?? "/", path)?
+        load(root, child, chain, mut sources, mut inputs)?
+    }
+    for e in members(field(doc, "profiles"))? {
+        check_keys(e.value, ["extends", "targets", "deny", "required_isolation", "sandbox", "reasoning_effort", "mcp", "hooks"])?
+        sources.push(Source { file: file.clone(), key: e.key.clone(), value: e.value.clone() })
+    }
+}
+
+fn resolve(name: str, stack: Vec<str>, mut lineage: Vec<Source>, sources: Vec<Source>, mut deny: Vec<str>) -> toml.Value fails { Problem } {
+    guard(stack, name)?
+    let p = empty()
+    let found = false
+    for src in sources {
+        if src.key == name {
+            p = merge(p, src.value, true)?
+            found = true
+        }
+    }
+    if !found { fail invalid("Missing profile $name") }
+    let base = empty()
+    if p.get("extends") is .Some(_) {
+        let chain = stack.clone()
+        chain.push(name.clone())
+        base = resolve(string(p, "extends"), chain, mut lineage, sources, mut deny)?
+    }
+    for src in sources {
+        if src.key == name { lineage.push(src.clone()) }
+    }
+    for rule in strings(p, "deny")? {
+        if !deny.contains(rule) { deny.push(rule.clone()) }
+    }
+    merge(base, p, false)?
+}
+
+fn normalize(file: str, profile: str) -> Intent needs { std.sys.Fs } fails { Problem } {
+    let sources: Vec<Source> = []
+    let inputs: Vec<str> = []
+    load(std.path.parent(file) ?? "/", file, [], mut sources, mut inputs)?
+    let lineage: Vec<Source> = []
+    let deny: Vec<str> = []
+    let fields = resolve(profile, [], mut lineage, sources, mut deny)?
+    let targets = strings(fields, "targets")?
+    if targets.is_empty() { fail invalid("Missing targets") }
+    Intent { profile: profile.clone(), targets, deny, fields, lineage, inputs }
+}
