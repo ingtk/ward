@@ -1,0 +1,191 @@
+namespace ward
+
+// Keep TOML types intact. Untagged JSON conversion would turn dates into strings.
+fn unknown_codex(raw: str, body: str, mut paths: Vec<str>) fails { Problem } {
+    let doc = toml.parse(raw) catch { _ => fail io() }
+    let wanted = toml.parse(body) catch { _ => fail internal() }
+    for e in members(doc)? {
+        let path = "[${quote(e.key)}]"
+        let Option.Some(next) = wanted.get(e.key) else {
+            paths.push(path)
+            continue
+        }
+        if e.key == "sandbox_mode" && valid_mode(string(doc, e.key)) { continue }
+        if e.key == "model_reasoning_effort" && valid_effort(string(doc, e.key)) { continue }
+        if e.key == "mcp_servers" && e.value is .Table { .. } {
+            for server in members(e.value)? {
+                if next.get(server.key) is .None {
+                    paths.push("$path[${quote(server.key)}]")
+                    continue
+                }
+                let servers = toml.Value.Table { entries: [server.clone()] }
+                validate_preferences(single("mcp", servers)) catch {
+                    Problem { .. } => paths.push("$path[${quote(server.key)}]"),
+                }
+            }
+        } else { paths.push(path) }
+    }
+}
+
+fn single(key: str, value: toml.Value) -> toml.Value {
+    .Table { entries: [toml.Entry { key: key.clone(), value: value.clone() }] }
+}
+
+// Only strings, lists and objects occur in the supported command-hook grammar.
+fn hook_value(v: std.json.Value) -> toml.Value fails { Problem } {
+    match v {
+        .Str { value } => .Str { v: value.clone() },
+        .List { items } => {
+            let list: Vec<toml.Value> = []
+            for i in 0..items.len() { list.push(hook_value(items.get(i))?) }
+            .Array { items: list }
+        },
+        .Object { keys, values } => {
+            let entries: Vec<toml.Entry> = []
+            let seen: Vec<str> = []
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                if seen.contains(key) { fail io() }
+                seen.push(key.clone())
+                entries.push(toml.Entry { key, value: hook_value(values.get(i))? })
+            }
+            .Table { entries }
+        },
+        _ => fail io(),
+    }
+}
+
+fn managed_claude(parent: str, key: str, v: std.json.Value) -> bool fails { Problem } {
+    if parent == "sandbox" && key == "enabled" { return v is .Bool { .. } }
+    if parent == "permissions" && key == "deny" {
+        let std.json.Value.List { items } = v else { return false }
+        for i in 0..items.len() {
+            let rule = items.get(i).as_str().unwrap_or("")
+            if !claude_rule(rule) { return false }
+        }
+        return true
+    }
+    if parent == "hooks" {
+        validate_preferences(single("hooks", single(key, hook_value(v)?)))?
+        return true
+    }
+    false
+}
+
+fn unknown_claude(obj: std.json.Value, wanted: std.json.Value, parent: str, mut paths: Vec<str>) fails { Problem } {
+    let std.json.Value.Object { keys, values } = obj else { fail io() }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if seen.contains(key) { fail io() }
+        seen.push(key.clone())
+        let value = values.get(i).clone()
+        let next = wanted.get(key) ?? std.json.Value.Null
+        if parent == "" {
+            if next is .Object { .. } && value is .Object { .. } {
+                unknown_claude(value, next, key, mut paths)?
+            } else { paths.push("[${quote(key)}]") }
+        } else if next is .Null || !(managed_claude(parent, key, value) ?? false) {
+            paths.push("[${quote(parent)}][${quote(key)}]")
+        }
+    }
+}
+
+fn drift(file: Output, old: str) -> Vec<str> fails { Problem } {
+    let paths: Vec<str> = []
+    if file.path.ends_with(".rules") {
+        let lines = file.body.lines()
+        let n: u64 = 0
+        for line in old.lines() {
+            n = n + 1
+            if line.trim() != "" && !lines.contains(line) { paths.push("line $n") }
+        }
+    } else if file.target == "codex" {
+        unknown_codex(old, file.body, mut paths)?
+    } else {
+        let obj = std.json.Value.parse(old) catch { _ => fail io() }
+        let wanted = std.json.Value.parse(file.body) catch { _ => fail internal() }
+        unknown_claude(obj, wanted, "", mut paths)?
+    }
+    paths
+}
+
+fn check_absolute(path: str) fails { Problem } {
+    if !path.starts_with("/") { fail io() }
+    for part in path.split("/") {
+        if part == "." || part == ".." { fail io() }
+    }
+}
+
+fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Problem } {
+    check_absolute(path)?
+    let dir = "/"
+    let parent = std.path.parent(path) ?? "/"
+    for component in parent.split("/") {
+        if component == "" { continue }
+        dir = std.path.join(dir, component)
+        let entry = std.sys.Fs.stat(dir) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return .None,
+            _ => fail io(),
+        }
+        if entry.kind != .Dir { fail io() }
+    }
+    let stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail io(),
+    }
+    if stat.kind != .File { fail io() }
+    .Some(stat)
+}
+
+fn diff(intent: Intent, plan: Projection, home: str, accepted: Vec<str>, mut diagnostics: Vec<str>) -> str needs { std.sys.Fs } fails { Problem } {
+    let changes: Vec<str> = []
+    let bindings: Vec<str> = []
+    let ids: Vec<str> = []
+    let destinations: Vec<str> = []
+    for f in plan.files { destinations.push(f.path.clone()) }
+    destinations.sort()
+    for name in destinations {
+        for f in plan.files {
+            if f.path != name { continue }
+            let path = std.path.join(home, name)
+            let target = quote(f.target)
+            let dest = quote(path)
+            let before = "null"
+            let mode: u16 = 0
+            let op = "create"
+            let after = quote(sha(f.body))
+            let remove = name.ends_with(".rules") && f.body == ""
+            if remove {
+                op = "unchanged"
+                after = "null"
+            }
+            if metadata(path)? is .Some(stat) {
+                mode = stat.mode
+                let raw = read_checked(path, stat)?
+                before = quote(sha(raw))
+                op = if raw == f.body { "unchanged" } else { "replace" }
+                if remove { op = "delete" }
+                for key in drift(f, raw)? {
+                    let native = quote(key)
+                    let id = sha("[$target,$dest,$before,$native]")
+                    ids.push(id.clone())
+                    if !accepted.contains(id) {
+                        diagnostics.push("{\"severity\":\"error\",\"code\":\"unresolved_drift\",\"message\":\"Remove [redacted]\",\"patch\":\"- [redacted]\",\"file\":$dest,\"target\":$target,\"path\":$native,\"deletion_id\":\"$id\"}")
+                    }
+                }
+            }
+            bindings.push("[$dest,$target,\"$op\",$before,$after,$mode]")
+            if op != "unchanged" {
+                let patch = if op == "create" { "+ [redacted]" } else if remove { "- [redacted]" } else { "- [redacted]\\n+ [redacted]" }
+                changes.push("{\"target\":$target,\"path\":$dest,\"operation\":\"$op\",\"patch\":\"$patch\",\"before_sha256\":$before,\"after_sha256\":$after}")
+            }
+        }
+    }
+    ids.sort()
+    if ids != accepted { fail Problem { status: 5, code: "deletion_mismatch", message: "Missing or stale deletion IDs" } }
+    let approvals = std.json.encode(ids)
+    // JCS subset: fixed ASCII keys in lexical order, arrays, strings, null and small integers.
+    let canonical = "{\"accepted_deletions\":$approvals,\"catalog\":1,\"files\":[${std.text.join(bindings, ",")}],\"inputs\":${std.json.encode(intent.inputs)},\"profile\":${quote(intent.profile)},\"targets\":${std.json.encode(intent.targets)},\"version\":1,\"warnings\":[${std.text.join(plan.warnings, ",")}]}"
+    "{\"accepted_deletions\":$approvals,\"changes\":[${std.text.join(changes, ",")}],\"plan_hash\":\"${sha(canonical)}\"}"
+}

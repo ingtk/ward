@@ -1,0 +1,159 @@
+namespace ward
+
+struct Output { target: str, path: str, body: str }
+struct Projection { files: Vec<Output>, warnings: Vec<str> }
+
+fn emit(table: toml.Value, prefix: str) -> str fails { Problem } {
+    let entries = members(table)?
+    let out = ""
+    for e in entries {
+        if e.value is .Table { .. } { continue }
+        let literal = toml.encode_json(e.value, false)
+        out.push("${quote(e.key)} = $literal\n")
+    }
+    for e in entries {
+        if e.value is .Table { .. } {
+            let name = "$prefix${quote(e.key)}"
+            out.push("[$name]\n")
+            out.push(emit(e.value, "$name.")?)
+        }
+    }
+    out.replace("\u{7f}", "\\u007f")
+}
+
+fn warning(intent: Intent, target: str, key: str) -> str {
+    let file = ""
+    let path = ""
+    for src in intent.lineage {
+        if src.value.get(key) is .Some(_) {
+            file = src.file.clone()
+            path = "profiles.${src.key}.$key"
+        }
+    }
+    "{\"code\":\"unsupported\",\"file\":${quote(file)},\"message\":\"Preference omitted\",\"path\":${quote(path)},\"severity\":\"warning\",\"target\":${quote(target)}}"
+}
+
+fn valid_mode(s: str) -> bool {
+    let modes: Vec<str> = ["read-only", "workspace-write", "danger-full-access"]
+    modes.contains(s)
+}
+
+fn valid_effort(s: str) -> bool {
+    let efforts: Vec<str> = ["none", "minimal", "low", "medium", "high", "xhigh"]
+    efforts.contains(s)
+}
+
+fn validate_profile(v: toml.Value) -> Vec<str> fails { Problem } {
+    if v.get("required_isolation") is .Some(_) { fail invalid("Isolation cannot be verified") }
+    let targets = strings(v, "targets")?
+    let seen: Vec<str> = []
+    for t in targets {
+        if t != "claude" && t != "codex" && t != "antigravity" { fail invalid("Unknown target") }
+        if seen.contains(t) { fail invalid("Duplicate target") }
+        seen.push(t.clone())
+    }
+    validate_preferences(v)?
+    targets
+}
+
+fn validate_preferences(v: toml.Value) fails { Problem } {
+    for e in members(field(v, "mcp"))? {
+        check_keys(e.value, ["command", "args", "env", "enabled"])?
+        if e.key == "" || string(e.value, "command") == "" { fail invalid("Invalid stdio server") }
+        let _ = strings(e.value, "args")?
+        if e.value.get("enabled") is .Some(_) && e.value.get_bool("enabled") is .None { fail invalid("Expected enabled boolean") }
+        for var in members(field(e.value, "env"))? {
+            if !(var.value is .Str { .. }) { fail invalid("Expected environment string") }
+        }
+    }
+    for event in members(field(v, "hooks"))? {
+        let toml.Value.Array { items } = event.value else { fail invalid("Expected hook groups") }
+        for group in items {
+            check_keys(group, ["matcher", "hooks"])?
+            if group.get("matcher") is .Some(_) && group.get_str("matcher") is .None { fail invalid("Invalid matcher") }
+            let Option.Some(actions) = group.get_array("hooks") else { fail invalid("Expected actions") }
+            for action in actions {
+                check_keys(action, ["type", "command"])?
+                if string(action, "type") != "command" || string(action, "command") == "" { fail invalid("Invalid hook") }
+            }
+        }
+    }
+    if v.get("reasoning_effort") is .Some(_) && !valid_effort(string(v, "reasoning_effort")) { fail invalid("Invalid reasoning effort") }
+    if v.get("sandbox") is .Some(_) && !valid_mode(string(v, "sandbox")) && v.get_bool("sandbox") is .None {
+        fail invalid("Expected sandbox boolean or mode")
+    }
+}
+
+fn internal() -> Problem {
+    Problem { status: 1, code: "internal", message: "Cannot encode projection" }
+}
+
+fn prefix_words(prefix: str) -> Vec<str> fails { Problem } {
+    let words = prefix.split(" ")
+    if words.contains("") { fail invalid("Empty prefix") }
+    for word in words {
+        for c in word.chars() {
+            if c < 33 || c == 127 || c == 40 || c == 41 || c == 42 || c == 92 {
+                fail invalid("Expected literal command words")
+            }
+        }
+    }
+    words
+}
+
+fn claude_rule(rule: str) -> bool {
+    if !rule.starts_with("Bash(") || !rule.ends_with(")") || rule.len() <= 6 { return false }
+    let _ = prefix_words(rule[5..rule.len() - 1].clone()) catch { Problem { .. } => return false }
+    true
+}
+
+fn project(intent: Intent) -> Projection fails { Problem } {
+    let v = intent.fields.clone()
+    let files: Vec<Output> = []
+    let warnings: Vec<str> = []
+    for t in intent.targets {
+        let claude = t == "claude"
+        let codex = t == "codex"
+        let rules = ""
+        let permissions: Vec<str> = []
+        for rule in intent.deny {
+            if claude && claude_rule(rule) {
+                permissions.push(rule.clone())
+            } else if codex && rule.starts_with("outside-sandbox:") {
+                let words = prefix_words(rule[16..rule.len()].clone())?
+                rules.push("prefix_rule(pattern=${std.json.encode(words)}, decision=\"forbidden\")\n")
+            } else { fail invalid("Cannot enforce deny on $t") }
+        }
+        let json: Vec<str> = []
+        if !permissions.is_empty() { json.push("\"permissions\":{\"deny\":${std.json.encode(permissions)}}") }
+        let entries: Vec<toml.Entry> = []
+        for e in members(v)? {
+            let key = e.key.clone()
+            if key == "sandbox" && claude && e.value is .Bool { .. } {
+                json.push("\"sandbox\":{\"enabled\":${toml.encode_json(e.value, false)}}")
+            } else if key == "hooks" && claude {
+                json.push("\"hooks\":${toml.encode_json(e.value, false)}")
+            } else if key == "mcp" && codex {
+                entries.push(toml.Entry { key: "mcp_servers", value: e.value.clone() })
+            } else if key == "sandbox" && codex && e.value is .Str { .. } {
+                entries.push(toml.Entry { key: "sandbox_mode", value: e.value.clone() })
+            } else if key == "reasoning_effort" && codex {
+                entries.push(toml.Entry { key: "model_reasoning_effort", value: e.value.clone() })
+            } else if key == "sandbox" || key == "reasoning_effort" || key == "mcp" || key == "hooks" {
+                warnings.push(warning(intent, t, key))
+            }
+        }
+        if claude {
+            let body = "{${std.text.join(json, ",")}}\n"
+            let _ = std.json.Value.parse(body) catch { _ => fail internal() }
+            files.push(Output { target: t.clone(), path: ".claude/settings.json", body })
+        }
+        if codex {
+            let body = emit(toml.Value.Table { entries }, "")?
+            let _ = toml.parse(body) catch { _ => fail internal() }
+            files.push(Output { target: t.clone(), path: ".codex/config.toml", body })
+            files.push(Output { target: t.clone(), path: ".codex/rules/ward.rules", body: rules })
+        }
+    }
+    Projection { files, warnings }
+}

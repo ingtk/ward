@@ -1,0 +1,77 @@
+namespace ward
+
+fn rejected() -> bool needs { std.sys.Fs } {
+    let intent = normalize("/root/main", "work") catch { Problem { status, .. } => return status == 3 }
+    let _ = project(intent) catch { Problem { status, .. } => return status == 3 }
+    false
+}
+
+test "parent-relative includes, inheritance and union" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root/sub")?
+        std.sys.write_text("/root/base", "[profiles.base]\ntargets=['codex']\ndeny=['Bash(ls)']\n")?
+        std.sys.write_text("/root/sub/next", "include=['../base']\n[profiles.mid]\nextends='base'\nsandbox=true")?
+        std.sys.write_text("/root/main", "include=['sub/next']\n[profiles.work]\nextends='mid'\ntargets=['claude']\ndeny=['Bash(ls)','Bash(cat)']\nreasoning_effort='high'")?
+        let intent = normalize("/root/main", "work")?
+        assert intent.deny.len() == 2
+        assert intent.inputs.len() == 3
+        let plan = project(intent)?
+        assert plan.warnings.len() == 1
+        assert plan.files[0].body.contains("\"enabled\":true")
+        assert plan.files[0].body.contains("Bash(ls)")
+    }
+}
+
+test "diamond and repeated include load common once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        let common = "[profiles.base]\ntargets=['claude']"
+        std.sys.write_text("/root/common", common)?
+        std.sys.write_text("/root/a", "include=['common','./common']")?
+        std.sys.write_text("/root/b", "include=['common']")?
+        std.sys.write_text("/root/main", "include=['a','b']\n[profiles.work]\nextends='base'")?
+        let intent = normalize("/root/main", "work")?
+        assert intent.inputs.len() == 4
+        assert intent.inputs[2] == sha("\"/root/common\"${sha(common)}")
+        assert intent.lineage.len() == 2
+    }
+}
+
+test "cycles, conflicts and root boundary" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.write_text("/root/base", "include=['main']")?
+        std.sys.write_text("/root/main", "include=['base']")?
+        assert rejected()
+        std.sys.write_text("/root/main", "include=['../base']")?
+        assert rejected()
+        std.sys.write_text("/root/main", "[profiles.work]\nextends='work'")?
+        assert rejected()
+        std.sys.write_text("/root/base", "[profiles.work]\nsandbox=true")?
+        std.sys.write_text("/root/main", "include=['base']\n[profiles.work]\ntargets=['claude']\nsandbox=false")?
+        assert rejected()
+    }
+}
+
+test "unverified safety blocks all targets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.write_text("/root/main", "[profiles.work]\ntargets=['claude','antigravity']\ndeny=['Bash(ls)']")?
+        assert rejected()
+        std.sys.write_text("/root/main", "[profiles.work]\ntargets=['codex']\nsandbox='danger-full-access'\nrequired_isolation=true")?
+        assert rejected()
+    }
+}
+
+test "codex fixture" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.write_text("/root/main", "[profiles.work]\ntargets=['codex']\ndeny=['outside-sandbox:git push']\n[profiles.work.mcp.'a.b']\ncommand='tool'\nargs=['a\"b','c\\d']\nenabled=true\n[profiles.work.mcp.'a.b'.env]\n'x y'='z'")?
+        let plan = project(normalize("/root/main", "work")?)?
+        assert plan.files[1].body == "prefix_rule(pattern=[\"git\",\"push\"], decision=\"forbidden\")\n"
+        let body = plan.files[0].body.clone()
+        let doc = toml.parse(body)?
+        assert string(field(field(doc, "mcp_servers"), "a.b"), "command") == "tool"
+        provide { std.sys.SystemStdio } { std.sys.Stdio.write_out("FIXTURE=${quote(body)}\n")? }
+    }
+}
