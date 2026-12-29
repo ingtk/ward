@@ -72,7 +72,7 @@ fn execute(cmd: str, args: Vec<str>, mut diagnostics: Vec<str>) -> str needs { s
     diagnostics = plan.warnings.clone()
     if cmd == "validate" { return "{\"valid\":true}" }
     let home = std.sys.Env.var("WARD_HOME").unwrap_or(std.sys.Env.var("HOME").unwrap_or(""))
-    if !home.starts_with("/") { fail io() }
+    check_absolute(home)?
     diff(intent, plan, home, req.accepted, mut diagnostics)?
 }
 

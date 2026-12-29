@@ -114,8 +114,10 @@ fn read_descriptor(fd: std.os.Fd, expected: std.sys.Stat) -> str needs { std.sys
     bytes.to_str() catch { _ => fail io() }
 }
 
-fn load(root: str, pinned: std.sys.Stat, file: str, stack: Vec<str>, mut sources: Vec<Source>, mut inputs: Vec<str>) needs { std.sys.Fs } fails { Problem } {
+fn load(root: str, pinned: std.sys.Stat, file: str, stack: Vec<str>, mut visited: Vec<str>, mut sources: Vec<Source>, mut inputs: Vec<str>) needs { std.sys.Fs } fails { Problem } {
     guard(stack, file)?
+    if visited.contains(file) { return }
+    visited.push(file.clone())
     let chain = stack.clone()
     chain.push(file.clone())
     let expected = std.sys.Fs.stat(file) catch { _ => fail io() }
@@ -128,7 +130,7 @@ fn load(root: str, pinned: std.sys.Stat, file: str, stack: Vec<str>, mut sources
     inputs.push(sha("${quote(file)}${sha(raw)}"))
     for path in strings(doc, "include")? {
         let child = checked(root, std.path.parent(file) ?? "/", path)?
-        load(root, pinned, child, chain, mut sources, mut inputs)?
+        load(root, pinned, child, chain, mut visited, mut sources, mut inputs)?
     }
     for e in members(field(doc, "profiles"))? {
         check_keys(e.value, ["extends", "targets", "deny", "required_isolation", "sandbox", "reasoning_effort", "mcp", "hooks"])?
@@ -167,20 +169,20 @@ fn normalize(file: str, profile: str) -> Intent needs { std.sys.Fs } fails { Pro
     let inputs: Vec<str> = []
     let root = std.path.parent(file) ?? "/"
     let pinned = std.sys.Fs.stat(root) catch { _ => fail io() }
-    load(root, pinned, file, [], mut sources, mut inputs)?
+    let visited: Vec<str> = []
+    load(root, pinned, file, [], mut visited, mut sources, mut inputs)?
     for src in sources {
         if src.key != profile {
             let history: Vec<Source> = []
             let rules: Vec<str> = []
             let other = resolve(src.key, [], mut history, sources, mut rules)?
-            let _ = strings(other, "targets")?
-            validate_preferences(other)?
+            let _ = validate_profile(other)?
         }
     }
     let lineage: Vec<Source> = []
     let deny: Vec<str> = []
     let fields = resolve(profile, [], mut lineage, sources, mut deny)?
-    let targets = strings(fields, "targets")?
+    let targets = validate_profile(fields)?
     if targets.is_empty() { fail invalid("Missing targets") }
     Intent { profile: profile.clone(), targets, deny, fields, lineage, inputs }
 }

@@ -22,6 +22,21 @@ test "parent-relative includes, inheritance and union" {
     }
 }
 
+test "diamond and repeated include load common once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        let common = "[profiles.base]\ntargets=['claude']"
+        std.sys.write_text("/root/common", common)?
+        std.sys.write_text("/root/a", "include=['common','./common']")?
+        std.sys.write_text("/root/b", "include=['common']")?
+        std.sys.write_text("/root/main", "include=['a','b']\n[profiles.work]\nextends='base'")?
+        let intent = normalize("/root/main", "work")?
+        assert intent.inputs.len() == 4
+        assert intent.inputs[2] == sha("\"/root/common\"${sha(common)}")
+        assert intent.lineage.len() == 2
+    }
+}
+
 test "cycles, conflicts and root boundary" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/root")?

@@ -33,6 +33,29 @@ fn warning(intent: Intent, target: str, key: str) -> str {
     "{\"code\":\"unsupported\",\"file\":${quote(file)},\"message\":\"Preference omitted\",\"path\":${quote(path)},\"severity\":\"warning\",\"target\":${quote(target)}}"
 }
 
+fn valid_mode(s: str) -> bool {
+    let modes: Vec<str> = ["read-only", "workspace-write", "danger-full-access"]
+    modes.contains(s)
+}
+
+fn valid_effort(s: str) -> bool {
+    let efforts: Vec<str> = ["none", "minimal", "low", "medium", "high", "xhigh"]
+    efforts.contains(s)
+}
+
+fn validate_profile(v: toml.Value) -> Vec<str> fails { Problem } {
+    if v.get("required_isolation") is .Some(_) { fail invalid("Isolation cannot be verified") }
+    let targets = strings(v, "targets")?
+    let seen: Vec<str> = []
+    for t in targets {
+        if t != "claude" && t != "codex" && t != "antigravity" { fail invalid("Unknown target") }
+        if seen.contains(t) { fail invalid("Duplicate target") }
+        seen.push(t.clone())
+    }
+    validate_preferences(v)?
+    targets
+}
+
 fn validate_preferences(v: toml.Value) fails { Problem } {
     for e in members(field(v, "mcp"))? {
         check_keys(e.value, ["command", "args", "env", "enabled"])?
@@ -55,8 +78,8 @@ fn validate_preferences(v: toml.Value) fails { Problem } {
             }
         }
     }
-    if v.get("reasoning_effort") is .Some(_) && v.get_str("reasoning_effort") is .None { fail invalid("Expected effort string") }
-    if v.get("sandbox") is .Some(_) && v.get_str("sandbox") is .None && v.get_bool("sandbox") is .None {
+    if v.get("reasoning_effort") is .Some(_) && !valid_effort(string(v, "reasoning_effort")) { fail invalid("Invalid reasoning effort") }
+    if v.get("sandbox") is .Some(_) && !valid_mode(string(v, "sandbox")) && v.get_bool("sandbox") is .None {
         fail invalid("Expected sandbox boolean or mode")
     }
 }
@@ -78,24 +101,23 @@ fn prefix_words(prefix: str) -> Vec<str> fails { Problem } {
     words
 }
 
+fn claude_rule(rule: str) -> bool {
+    if !rule.starts_with("Bash(") || !rule.ends_with(")") || rule.len() <= 6 { return false }
+    let _ = prefix_words(rule[5..rule.len() - 1].clone()) catch { Problem { .. } => return false }
+    true
+}
+
 fn project(intent: Intent) -> Projection fails { Problem } {
     let v = intent.fields.clone()
-    if v.get("required_isolation") is .Some(_) { fail invalid("Isolation cannot be verified") }
-    validate_preferences(v)?
     let files: Vec<Output> = []
     let warnings: Vec<str> = []
-    let seen: Vec<str> = []
     for t in intent.targets {
-        if seen.contains(t) { fail invalid("Duplicate target") }
-        seen.push(t.clone())
         let claude = t == "claude"
         let codex = t == "codex"
-        if !claude && !codex && t != "antigravity" { fail invalid("Unknown target") }
         let rules = ""
         let permissions: Vec<str> = []
         for rule in intent.deny {
-            if claude && rule.starts_with("Bash(") && rule.ends_with(")") && rule.len() > 6 {
-                let _ = prefix_words(rule[5..rule.len() - 1].clone())?
+            if claude && claude_rule(rule) {
                 permissions.push(rule.clone())
             } else if codex && rule.starts_with("outside-sandbox:") {
                 let words = prefix_words(rule[16..rule.len()].clone())?
@@ -105,8 +127,6 @@ fn project(intent: Intent) -> Projection fails { Problem } {
         let json: Vec<str> = []
         if !permissions.is_empty() { json.push("\"permissions\":{\"deny\":${std.json.encode(permissions)}}") }
         let entries: Vec<toml.Entry> = []
-        let modes: Vec<str> = ["read-only", "workspace-write", "danger-full-access"]
-        let efforts: Vec<str> = ["none", "minimal", "low", "medium", "high", "xhigh"]
         for e in members(v)? {
             let key = e.key.clone()
             if key == "sandbox" && claude && e.value is .Bool { .. } {
@@ -115,9 +135,9 @@ fn project(intent: Intent) -> Projection fails { Problem } {
                 json.push("\"hooks\":${toml.encode_json(e.value, false)}")
             } else if key == "mcp" && codex {
                 entries.push(toml.Entry { key: "mcp_servers", value: e.value.clone() })
-            } else if key == "sandbox" && codex && modes.contains(string(v, key)) {
+            } else if key == "sandbox" && codex && e.value is .Str { .. } {
                 entries.push(toml.Entry { key: "sandbox_mode", value: e.value.clone() })
-            } else if key == "reasoning_effort" && codex && efforts.contains(string(v, key)) {
+            } else if key == "reasoning_effort" && codex {
                 entries.push(toml.Entry { key: "model_reasoning_effort", value: e.value.clone() })
             } else if key == "sandbox" || key == "reasoning_effort" || key == "mcp" || key == "hooks" {
                 warnings.push(warning(intent, t, key))

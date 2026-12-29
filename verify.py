@@ -21,12 +21,12 @@ def snapshot():
     return {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
 
 
-def run(cmd, status=0, *flags, request=None):
+def run(cmd, status=0, *flags, request=None, target_home=None):
     args = ["./ward", cmd, "--json", *flags]
     if request is not None:
         args.extend(["--request", "-"])
     proc = subprocess.run(args, input=request, text=True, capture_output=True,
-                          env=dict(os.environ, WARD_HOME=str(home)))
+                          env=dict(os.environ, WARD_HOME=target_home or str(home)))
     assert proc.returncode == status, (args, proc.returncode, proc.stdout, proc.stderr)
     reply = json.loads(proc.stdout)
     assert proc.stdout.endswith("\n") and proc.stdout.count("\n") == 1
@@ -69,8 +69,20 @@ with tempfile.TemporaryDirectory() as tmp:
     schema = run("schema")["data"]
     assert set(schema) == {"commands", "targets", "model", "mappings"}
     assert len(schema["mappings"]) == 18
+    apply = schema["commands"]["apply"]
+    assert apply["type"] == "object" and apply["additionalProperties"] is False
+    assert apply["properties"] == schema["commands"]["diff"]["properties"]
+    assert "--dry-run" in apply["description"]
     profile = "[profiles.default]\n"
     ag = profile + "targets=['antigravity']\n"
+    for line in ["sandbox='read_only'", "reasoning_effort='max'"]:
+        check(ag + line)
+    for line in ["targets=['invalid']", "targets=['codex','codex']", "required_isolation=true"]:
+        config.write_text(ag + "[profiles.other]\n" + line)
+        run("validate", 3, "--config", str(config), "--profile", "default")
+    check(ag + "sandbox='read-only'\nreasoning_effort='high'", 0)
+    for alias in ["missing/../home", "./home"]:
+        run("diff", 4, "--config", str(config), target_home=f"{root}/{alias}")
     for line in ["deny=['Bash(ls)']", "required_isolation=true", "oops=1",
                  "extends='default'", "sandbox=false\nrequired_isolation=true"]:
         check(ag + line)
@@ -142,3 +154,52 @@ with tempfile.TemporaryDirectory() as tmp:
         if not status:
             assert result["data"]["changes"] == []
     print("parse failure, stale IDs and clean second render passed")
+
+    config.write_text("""
+[profiles.default]
+targets = ["claude"]
+sandbox = false
+deny = ["Bash(cat)"]
+[profiles.default.hooks]
+PreToolUse = [{hooks=[{type="command",command="new"}]}]
+[profiles.tools]
+targets = ["codex"]
+sandbox = "workspace-write"
+reasoning_effort = "high"
+[profiles.tools.mcp."a.b"]
+command = "new"
+enabled = false
+args = ["new"]
+env = {FOO="new"}
+""")
+    claude = home / ".claude/settings.json"
+    codex = home / ".codex/config.toml"
+    settings = {"sandbox": {"enabled": True}, "permissions": {"deny": ["Bash(ls)"]},
+                "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "old"}]}]}}
+    claude.write_text(canonical(settings))
+    server = """sandbox_mode = "read-only"
+model_reasoning_effort = "medium"
+[mcp_servers."a.b"]
+command = "old"
+enabled = true
+args = ["old"]
+env = {FOO="old"}
+"""
+    codex.write_text(server)
+    original = snapshot()
+    for name in ["default", "tools"]:
+        data = run("diff", 0, "--config", str(config), "--profile", name)["data"]
+        assert data["accepted_deletions"] == [] and re.fullmatch("[0-9a-f]{64}", data["plan_hash"])
+        change, = data["changes"]
+        assert change["operation"] == "replace"
+    settings["sandbox"] = {"enabled": "true", "local": True}
+    settings["permissions"]["deny"] = ["Read(*)"]
+    settings["hooks"]["PreToolUse"][0]["hooks"][0]["local"] = True
+    settings["hooks"]["LocalEvent"] = []
+    claude.write_text(canonical(settings))
+    codex.write_text(server + 'local = "TOP_SECRET"\n[mcp_servers.local]\ncommand="local"\n')
+    original = snapshot()
+    for name, expected in [("default", 5), ("tools", 2)]:
+        reply = run("diff", 5, "--config", str(config), "--profile", name)
+        assert sum(d["code"] == "unresolved_drift" for d in reply["diagnostics"]) == expected
+    print("managed updates and ambiguous native entries passed")

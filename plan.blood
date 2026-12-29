@@ -1,37 +1,92 @@
 namespace ward
 
-fn parse_native(path: str, raw: str) -> std.json.Value fails { Problem } {
-    let text = raw.clone()
-    if path.ends_with(".toml") {
-        let doc = toml.parse(raw) catch { _ => fail io() }
-        text = toml.encode_json(doc, false)
+// Keep TOML types intact. Untagged JSON conversion would turn dates into strings.
+fn unknown_codex(raw: str, body: str, mut paths: Vec<str>) fails { Problem } {
+    let doc = toml.parse(raw) catch { _ => fail io() }
+    let wanted = toml.parse(body) catch { _ => fail internal() }
+    for e in members(doc)? {
+        let path = "[${quote(e.key)}]"
+        let Option.Some(next) = wanted.get(e.key) else {
+            paths.push(path)
+            continue
+        }
+        if e.key == "sandbox_mode" && valid_mode(string(doc, e.key)) { continue }
+        if e.key == "model_reasoning_effort" && valid_effort(string(doc, e.key)) { continue }
+        if e.key == "mcp_servers" && e.value is .Table { .. } {
+            for server in members(e.value)? {
+                if next.get(server.key) is .None {
+                    paths.push("$path[${quote(server.key)}]")
+                    continue
+                }
+                let servers = toml.Value.Table { entries: [server.clone()] }
+                validate_preferences(single("mcp", servers)) catch {
+                    Problem { .. } => paths.push("$path[${quote(server.key)}]"),
+                }
+            }
+        } else { paths.push(path) }
     }
-    let obj = std.json.Value.parse(text) catch { _ => fail io() }
-    if !(obj is .Object { .. }) { fail io() }
-    obj
 }
 
-fn unknown(old: std.json.Value, wanted: std.json.Value, parent: str, mut paths: Vec<str>) fails { Problem } {
-    let std.json.Value.Object { keys, values } = old else { fail io() }
+fn single(key: str, value: toml.Value) -> toml.Value {
+    .Table { entries: [toml.Entry { key: key.clone(), value: value.clone() }] }
+}
+
+// Only strings, lists and objects occur in the supported command-hook grammar.
+fn hook_value(v: std.json.Value) -> toml.Value fails { Problem } {
+    match v {
+        .Str { value } => .Str { v: value.clone() },
+        .List { items } => {
+            let list: Vec<toml.Value> = []
+            for i in 0..items.len() { list.push(hook_value(items.get(i))?) }
+            .Array { items: list }
+        },
+        .Object { keys, values } => {
+            let entries: Vec<toml.Entry> = []
+            let seen: Vec<str> = []
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                if seen.contains(key) { fail io() }
+                seen.push(key.clone())
+                entries.push(toml.Entry { key, value: hook_value(values.get(i))? })
+            }
+            .Table { entries }
+        },
+        _ => fail io(),
+    }
+}
+
+fn managed_claude(parent: str, key: str, v: std.json.Value) -> bool fails { Problem } {
+    if parent == "sandbox" && key == "enabled" { return v is .Bool { .. } }
+    if parent == "permissions" && key == "deny" {
+        let std.json.Value.List { items } = v else { return false }
+        for i in 0..items.len() {
+            let rule = items.get(i).as_str().unwrap_or("")
+            if !claude_rule(rule) { return false }
+        }
+        return true
+    }
+    if parent == "hooks" {
+        validate_preferences(single("hooks", single(key, hook_value(v)?)))?
+        return true
+    }
+    false
+}
+
+fn unknown_claude(obj: std.json.Value, wanted: std.json.Value, parent: str, mut paths: Vec<str>) fails { Problem } {
+    let std.json.Value.Object { keys, values } = obj else { fail io() }
     let seen: Vec<str> = []
     for i in 0..keys.len() {
-        let k = keys.get(i).clone()
-        if seen.contains(k) { fail io() }
-        seen.push(k.clone())
-        let path = "$parent[${quote(k)}]"
-        let v = values.get(i).clone()
-        let next = wanted.get(k) ?? std.json.Value.Null
-        if v is .Object { .. } && next is .Object { .. } {
-            unknown(v, next, path, mut paths)?
-        } else if next is .Null || v != next {
-            let mode = v.as_str().unwrap_or("")
-            let modes: Vec<str> = ["read-only", "workspace-write", "danger-full-access"]
-            let efforts: Vec<str> = ["none", "minimal", "low", "medium", "high", "xhigh"]
-            if !(next is .Null) && parent == "" {
-                if k == "sandbox_mode" && modes.contains(mode) { continue }
-                if k == "model_reasoning_effort" && efforts.contains(mode) { continue }
-            }
-            paths.push(path)
+        let key = keys.get(i).clone()
+        if seen.contains(key) { fail io() }
+        seen.push(key.clone())
+        let value = values.get(i).clone()
+        let next = wanted.get(key) ?? std.json.Value.Null
+        if parent == "" {
+            if next is .Object { .. } && value is .Object { .. } {
+                unknown_claude(value, next, key, mut paths)?
+            } else { paths.push("[${quote(key)}]") }
+        } else if next is .Null || !(managed_claude(parent, key, value) ?? false) {
+            paths.push("[${quote(parent)}][${quote(key)}]")
         }
     }
 }
@@ -45,13 +100,25 @@ fn drift(file: Output, old: str) -> Vec<str> fails { Problem } {
             n = n + 1
             if line.trim() != "" && !lines.contains(line) { paths.push("line $n") }
         }
+    } else if file.target == "codex" {
+        unknown_codex(old, file.body, mut paths)?
     } else {
-        unknown(parse_native(file.path, old)?, parse_native(file.path, file.body)?, "", mut paths)?
+        let obj = std.json.Value.parse(old) catch { _ => fail io() }
+        let wanted = std.json.Value.parse(file.body) catch { _ => fail internal() }
+        unknown_claude(obj, wanted, "", mut paths)?
     }
     paths
 }
 
+fn check_absolute(path: str) fails { Problem } {
+    if !path.starts_with("/") { fail io() }
+    for part in path.split("/") {
+        if part == "." || part == ".." { fail io() }
+    }
+}
+
 fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Problem } {
+    check_absolute(path)?
     let dir = "/"
     let parent = std.path.parent(path) ?? "/"
     for component in parent.split("/") {
